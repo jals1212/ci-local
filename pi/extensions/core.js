@@ -24,6 +24,7 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 
 import { BRAND, GLYPHS, alive, duration, lastRun, render, runState } from '@jals1212/ci-local/status'
+import { programStatusClear, programStatusReport, programStatusSet } from './program-status.js'
 
 const PROJECT_LINE = /^\s*CI_PROJECT=(?:"([a-z0-9][a-z0-9_-]*)"|'([a-z0-9][a-z0-9_-]*)'|([a-z0-9][a-z0-9_-]*))\s*(?:#.*)?$/
 
@@ -785,6 +786,35 @@ export function herdrSend({ pane, socket }, { timeoutMs = 2000 } = {}) {
       conn.on('error', () => finish(false))
       conn.on('close', () => finish(false))
     })
+}
+
+// The Program Status Protocol (OSC 7501, see program-status.js): the same line
+// is also the `ci` record of the terminal Pi runs in, whichever terminal that
+// is. The state is the run's own; a record is written when what it would say
+// changes, and cleared when the line goes (or the session ends).
+
+const PROGRAM_STATUS_ID = 'ci'
+const PROGRAM_STATUS_APP = 'ci-local'
+const PROGRAM_STATUS_STATES = { queued: 'working', starting: 'working', running: 'working', passed: 'done', failed: 'error', stopped: 'idle' }
+
+/**
+ * Keeps the terminal's `ci` record in step with `update(run, text)`, `text` being
+ * the Herdr line of the run (null: none, so the record goes). A run has no
+ * real percentage, so no progress. `stream` is process.stdout unless given.
+ */
+export function createProgramStatusLine({ stream } = {}) {
+  let shown = null // the report the terminal has
+  const update = (run, line) => {
+    if (!run || line === null) return clear()
+    const state = PROGRAM_STATUS_STATES[run.state.state] ?? 'idle'
+    const status = { state, id: PROGRAM_STATUS_ID, app: PROGRAM_STATUS_APP, title: 'ci', msg: line }
+    const report = programStatusReport(status)
+    if (report !== shown && programStatusSet(status, stream)) shown = report
+  }
+  const clear = () => {
+    if (shown !== null && programStatusClear(PROGRAM_STATUS_ID, stream)) shown = null
+  }
+  return { update, clear }
 }
 
 // herdr-app (the Herdr desktop app, on herdr-core `hc`): it has no metadata

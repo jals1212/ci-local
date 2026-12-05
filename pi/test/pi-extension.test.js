@@ -27,6 +27,7 @@ import {
   HERDR_TOKEN_MAX,
   createHerdrLine,
   createHerdrPublisher,
+  createProgramStatusLine,
   herdrPane,
   herdrReport,
   herdrSend,
@@ -866,4 +867,109 @@ test('herdrAppSend: the token is the terminal\'s ci label (empty clears it), tru
   assert.equal(await herdrAppSend({ terminal: 't1' }, { bin: join(dir, 'missing') })('x'), false)
   const { readFileSync } = await import('node:fs')
   assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['label|t1|ci=🚦 ci-local · ✓ passed|', 'label|t1|ci=|', 'label|t1|ci=fail|'])
+})
+
+// Program Status Protocol (OSC 7501): the `ci` record of the terminal Pi runs in.
+
+const fakeTerminal = (isTTY = true) => {
+  const out = { isTTY, writes: [], write(data) { out.writes.push(data); return true } }
+  return out
+}
+const osc = (state, text) => `\x1b]7501;state=${state}:id=ci:app=ci-local:title=Y2k=:msg=${Buffer.from(text).toString('base64')}\x1b\\`
+const OSC_CLEAR = '\x1b]7501;state=clear:id=ci\x1b\\'
+
+test('createProgramStatusLine: the run\'s real state, with the line Herdr carries as its message', () => {
+  const states = [
+    ['queued', 'working'],
+    ['starting', 'working'],
+    ['running', 'working'],
+    ['passed', 'done'],
+    ['failed', 'error'],
+    ['stopped', 'idle'],
+  ]
+  for (const [ci, protocol] of states) {
+    const terminal = fakeTerminal()
+    const line = createProgramStatusLine({ stream: terminal })
+    line.update({ key: 'k', state: { state: ci } }, `🚦 ci-local · ${ci}`)
+    assert.deepEqual(terminal.writes, [osc(protocol, `🚦 ci-local · ${ci}`)], ci)
+  }
+})
+
+test('createProgramStatusLine: no progress while no real percentage is known', () => {
+  const terminal = fakeTerminal()
+  createProgramStatusLine({ stream: terminal }).update({ key: 'k', state: { state: 'running', step: { index: 2, total: 4 } } }, 'x')
+  assert.doesNotMatch(terminal.writes[0], /progress/)
+})
+
+test('createProgramStatusLine: a report only when the encoded report changes', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  const running = { key: 'k', state: { state: 'running' } }
+  line.update(running, 'a')
+  line.update(running, 'a')
+  line.update(running, 'a')
+  assert.equal(terminal.writes.length, 1)
+  line.update(running, 'b')
+  assert.deepEqual(terminal.writes, [osc('working', 'a'), osc('working', 'b')])
+  line.update({ key: 'k', state: { state: 'passed' } }, 'b')
+  line.update({ key: 'k', state: { state: 'passed' } }, 'b')
+  assert.deepEqual(terminal.writes.slice(2), [osc('done', 'b')])
+})
+
+test('createProgramStatusLine: a line gone (no run, or a result past its window) clears the record once', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  line.update(null, null)
+  assert.deepEqual(terminal.writes, [], 'nothing shown: nothing to clear')
+  line.update({ key: 'k', state: { state: 'passed' } }, 'a')
+  line.update({ key: 'k', state: { state: 'passed' } }, null)
+  line.update(null, null)
+  assert.deepEqual(terminal.writes, [osc('done', 'a'), OSC_CLEAR])
+  line.update({ key: 'k', state: { state: 'passed' } }, 'a')
+  assert.equal(terminal.writes.length, 3, 'shown again after a clear')
+})
+
+test('createProgramStatusLine: clear() on the way out, once, and only when something is shown', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  line.clear()
+  assert.deepEqual(terminal.writes, [])
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  line.clear()
+  line.clear()
+  assert.deepEqual(terminal.writes, [osc('working', 'a'), OSC_CLEAR])
+})
+
+test('createProgramStatusLine: writes nothing to a stream that is not a terminal, and never throws', () => {
+  const pipe = fakeTerminal(false)
+  const line = createProgramStatusLine({ stream: pipe })
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  line.clear()
+  assert.deepEqual(pipe.writes, [])
+  const broken = createProgramStatusLine({ stream: { isTTY: true, write() { throw new Error('EPIPE') } } })
+  assert.doesNotThrow(() => {
+    broken.update({ key: 'k', state: { state: 'running' } }, 'a')
+    broken.clear()
+  })
+})
+
+test('createProgramStatusLine: a report that could not be written is tried again at the next update', () => {
+  const terminal = fakeTerminal(false)
+  const line = createProgramStatusLine({ stream: terminal })
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  terminal.isTTY = true
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  assert.deepEqual(terminal.writes, [osc('working', 'a')])
+})
+
+test('createProgramStatusLine: a real run, with the Herdr line as its message', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  const herdr = createHerdrLine()
+  const flying = { key: 'k', state: stateOf([run(), { ts: ago(1), event: 'start', step: 'lint', index: 2, total: 4 }]) }
+  line.update(flying, herdr.text(flying))
+  const failed = { key: 'k', state: stateOf(finished(1000, { result: 'failed' })) }
+  assert.equal(failed.state.state, 'failed')
+  line.update(failed, herdr.text(failed))
+  assert.deepEqual(terminal.writes, [osc('working', herdr.text(flying)), osc('error', herdr.text(failed))])
 })

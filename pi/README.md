@@ -99,6 +99,16 @@ runs ci-local or Docker itself:
   To try the mod without a run, set a label by hand in a Herdr app terminal
   with `hc label "$HC_TERMINAL_ID" ci="✓ test"`,
   and remove it with `hc label "$HC_TERMINAL_ID" ci=`.
+- **Terminal status (OSC 7501)**: in any terminal, the same line is also the
+  `ci` record of the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status.md)
+  (an escape sequence, draft rev 0.4), for a terminal or a multiplexer that
+  lists what each program in it is doing. It is written to Pi's stdout only
+  when that is a terminal, with no check of which one: `working` while a run is
+  queued, starting or running, `done` when it passed, `error` when it failed,
+  `idle` when it was stopped, with the line as its message and `ci` as its
+  title (`id=ci:app=ci-local`). It carries no progress: a run has no real
+  percentage. It is written when it changes, and cleared (`state=clear:id=ci`)
+  when the line goes, after the 5 minutes of a result or when the session ends.
 - **Only the session's own runs** get the cards and the notification, and
   reach the agent: runs this session started. A run started from Pi's bash
   tool names its session (ci-local records Pi's `PI_SESSION_ID` as `session`

@@ -25,6 +25,30 @@ const canRunTs = Boolean(process.features?.typescript)
 // Herdr. The Herdr test sets its own pane and socket.
 for (const name of ['HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HC_TERMINAL_ID']) delete process.env[name]
 
+// ...and never write to the real terminal either: OSC 7501 reports go to
+// process.stdout when it is a terminal, so it is not one unless a test swaps in
+// captureTerminal() (which holds back only those reports).
+Object.defineProperty(process.stdout, 'isTTY', { value: false, configurable: true, writable: true })
+function captureTerminal(isTTY = true) {
+  const writes = []
+  const { write } = process.stdout
+  process.stdout.isTTY = isTTY
+  process.stdout.write = function (data, ...rest) {
+    if (typeof data === 'string' && data.startsWith('\x1b]7501;')) return writes.push(data) > 0
+    return write.call(this, data, ...rest)
+  }
+  const restore = () => {
+    process.stdout.write = write
+    process.stdout.isTTY = false
+  }
+  return { writes, restore }
+}
+const reportOf = (osc) => {
+  const pairs = Object.fromEntries(osc.slice('\x1b]7501;'.length, -2).split(':').map((item) => item.split(/=(.*)/s).slice(0, 2)))
+  for (const key of ['title', 'msg']) if (key in pairs) pairs[key] = Buffer.from(pairs[key], 'base64').toString('utf8')
+  return pairs
+}
+
 const deadPid = () => Number(spawnSync('bash', ['-c', 'echo $$'], { encoding: 'utf8' }).stdout.trim())
 const ago = (ms) => new Date(Date.now() - ms).toISOString()
 
@@ -725,5 +749,80 @@ test('session_shutdown clears the Herdr token and the herdr-app label together, 
     server.close()
     for (const name of ['HERDR_ENV', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH', 'HC_TERMINAL_ID']) delete process.env[name]
     process.env.PATH = path
+  }
+})
+
+test('in any terminal, the footer is the ci record of OSC 7501 while the run goes, then its result, and the session clears it', TS, async () => {
+  const extension = await loadExtension()
+  const { repo, file } = glueRepo('glue-ci')
+  const terminal = captureTerminal()
+  try {
+    write(file, [runEvent('glue-ci', 'me')])
+    await withPolling(file, async (tick) => {
+      const me = await openSession(extension, { repo, sessionId: 'me' })
+      assert.equal(terminal.writes.length, 1)
+      assert.match(terminal.writes[0], /^\x1b\]7501;state=working:id=ci:app=ci-local:title=Y2k=:msg=[A-Za-z0-9+/=]+\x1b\\$/)
+      assert.match(reportOf(terminal.writes[0]).msg, /^🚦 ci-local · ⧗ /)
+      write(file, [record('end', { result: 'passed', durationMs: 1000, devStack: 'none' })])
+      tick()
+      assert.equal(reportOf(terminal.writes.at(-1)).state, 'done')
+      assert.match(reportOf(terminal.writes.at(-1)).msg, /^🚦 ci-local · ✓ passed .* · just now$/)
+      await me.shutdown()
+      assert.equal(terminal.writes.at(-1), '\x1b]7501;state=clear:id=ci\x1b\\')
+    })
+  } finally {
+    terminal.restore()
+  }
+})
+
+test('a failed run is state=error, and the same result is not reported again tick after tick', TS, async () => {
+  const extension = await loadExtension()
+  const { repo, file } = glueRepo('glue-ci')
+  const terminal = captureTerminal()
+  try {
+    write(file, [runEvent('glue-ci', 'me'), record('end', { result: 'failed', durationMs: 1000, devStack: 'none' })])
+    await withPolling(file, async (tick) => {
+      const me = await openSession(extension, { repo, sessionId: 'me' })
+      tick(20)
+      assert.equal(terminal.writes.length, 1, JSON.stringify(terminal.writes))
+      assert.equal(reportOf(terminal.writes[0]).state, 'error')
+      await me.shutdown()
+      assert.equal(terminal.writes.length, 2)
+    })
+  } finally {
+    terminal.restore()
+  }
+})
+
+test('with no run to show, nothing is written to the terminal, not even a clear', TS, async () => {
+  const extension = await loadExtension()
+  const { repo, file } = glueRepo('glue-ci')
+  const terminal = captureTerminal()
+  try {
+    await withPolling(file, async (tick) => {
+      const me = await openSession(extension, { repo, sessionId: 'me' })
+      tick(3)
+      await me.shutdown()
+      assert.deepEqual(terminal.writes, [])
+    })
+  } finally {
+    terminal.restore()
+  }
+})
+
+test('when stdout is not a terminal, no OSC 7501 is written', TS, async () => {
+  const extension = await loadExtension()
+  const { repo, file } = glueRepo('glue-ci')
+  const terminal = captureTerminal(false)
+  try {
+    write(file, [runEvent('glue-ci', 'me')])
+    await withPolling(file, async (tick) => {
+      const me = await openSession(extension, { repo, sessionId: 'me' })
+      tick(2)
+      await me.shutdown()
+      assert.deepEqual(terminal.writes, [])
+    })
+  } finally {
+    terminal.restore()
   }
 })

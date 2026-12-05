@@ -6,6 +6,13 @@ add or change behaviour and a patch version fixes.
 
 ## Unreleased
 
+### Added
+
+- Program Status Protocol (OSC 7501): in any terminal, the status line is also
+  the terminal's `ci` record (`working`, `done`, `error` or `idle`, from the
+  run's own state), written to stdout when it is a terminal and cleared when
+  the line goes. Herdr's token and label are unchanged.
+
 ## 0.7.1
 
 ### Fixed
