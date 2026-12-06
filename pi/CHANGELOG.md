@@ -6,6 +6,8 @@ add or change behaviour and a patch version fixes.
 
 ## Unreleased
 
+## 0.8.0
+
 ### Added
 
 - Program Status Protocol (OSC 7501): in any terminal, the status line is also
