@@ -14,9 +14,10 @@
 //   this session's process (a background job, even orphaned). Another
 //   session's run in the same repository, or one started in a terminal, shows
 //   in the status line alone.
-// - Herdr: in a pane Herdr runs, the status line is also the pane's `$ci`
-//   metadata token while a run is in flight and for 5 minutes after it ends,
-//   so a `["$ci"]` row in Herdr's Agents sidebar shows it (display only).
+// - Any terminal: the status line is also the terminal's `ci` record of the
+//   Program Status Protocol (OSC 7501), written when stdout is a terminal,
+//   while a run is in flight and for 5 minutes after it ends. It is the only
+//   report to the terminal: nothing goes to Herdr's socket or to `hc label`.
 // - When a run starts: a card in the transcript when it is starting (or
 //   waiting for its turn), another when its steps start; for you only (session
 //   entries, never in the model's context, never repeated after a reload).
@@ -43,11 +44,11 @@ import { Box, Text } from '@earendil-works/pi-tui'
 import { Type } from 'typebox'
 
 import {
+  createTerminalLine,
   LAUNCH_WAIT_MS,
   WAKE_TEXT,
   cardContent,
-  createHerdrLine,
-  createHerdrPublisher,
+  createProgramStatusLine,
   createDelivery,
   createStatusLine,
   createTracker,
@@ -55,10 +56,6 @@ import {
   eventsFileFor,
   exitCard,
   findProject,
-  herdrAppSend,
-  herdrAppTerminal,
-  herdrPane,
-  herdrSend,
   launchReport,
   launchRun,
   ownsRun,
@@ -108,13 +105,8 @@ function ciLocal(pi: ExtensionAPI, { launchWaitMs }: { launchWaitMs: number }) {
   // belongs to the session that started it; another session drops it.
   type Launch = ReturnType<typeof launchRun> & { seen: boolean; waiting: boolean; sessionId: string }
   const launches = new Map<number, Launch>()
-  // In a Herdr pane, the footer line is also the pane's `$ci` sidebar token
-  // (see createHerdrLine in core.js); null elsewhere. Read when a session
-  // starts following, so a test or a moved pane gets its own.
-  let herdr: { pane: string; socket: string; publisher: ReturnType<typeof createHerdrPublisher> } | undefined
-  // In a herdr-app (hc) terminal, the same line is the terminal's `ci` label
-  // (see herdrAppSend in core.js). A label has no TTL: no refresh.
-  let herdrApp: { terminal: string; publisher: ReturnType<typeof createHerdrPublisher> } | undefined
+  // The same line as the terminal's `ci` record (OSC 7501, see createProgramStatusLine in core.js).
+  let programStatus: ReturnType<typeof createProgramStatusLine> | undefined
 
   pi.on('agent_start', async () => {
     runActive = true
@@ -219,21 +211,10 @@ function ciLocal(pi: ExtensionAPI, { launchWaitMs }: { launchWaitMs: number }) {
     timer = undefined
   }
 
-  // A label has no TTL: when the session now runs in another herdr-app
-  // terminal (or in none), the one it leaves keeps its line until cleared.
-  async function leaveHerdrAppTerminal() {
-    const left = herdrApp
-    if (!left || herdrAppTerminal(process.env)?.terminal === left.terminal) return
-    herdrApp = undefined
-    left.publisher.update(null)
-    await left.publisher.idle()
-  }
-
   pi.on('session_start', async (event, ctx: ExtensionContext) => {
     stop()
     runActive = false
     startReason = event.reason
-    await leaveHerdrAppTerminal()
     follow(ctx)
   })
 
@@ -277,18 +258,9 @@ function ciLocal(pi: ExtensionAPI, { launchWaitMs }: { launchWaitMs: number }) {
     // already showed, and records each finished run it shows (see
     // createStatusLine in core.js).
     const statusLine = createStatusLine({ file, sessionId, reason })
-    const pane = herdrPane(process.env)
-    if (pane && (herdr?.pane !== pane.pane || herdr.socket !== pane.socket)) {
-      herdr = { ...pane, publisher: createHerdrPublisher({ send: herdrSend(pane) }) }
-    }
-    const appTerminal = herdrAppTerminal(process.env)
-    if (appTerminal && herdrApp?.terminal !== appTerminal.terminal) {
-      // session_start already cleared the terminal left (leaveHerdrAppTerminal);
-      // another caller switching here clears it without waiting.
-      herdrApp?.publisher.update(null)
-      herdrApp = { ...appTerminal, publisher: createHerdrPublisher({ send: herdrAppSend(appTerminal), refreshMs: Infinity }) }
-    }
-    const herdrLine = pane || appTerminal ? createHerdrLine() : undefined
+    programStatus = createProgramStatusLine()
+    const terminalStatus = programStatus
+    const terminalLine = createTerminalLine()
 
     const tick = () => {
       let run
@@ -299,11 +271,7 @@ function ciLocal(pi: ExtensionAPI, { launchWaitMs }: { launchWaitMs: number }) {
       }
       const { footer, changed } = statusLine.update(run)
       if (changed) ctx.ui.setStatus(KEY, footer)
-      if (herdrLine) {
-        const text = herdrLine.text(run)
-        if (pane) herdr?.publisher.update(text)
-        if (appTerminal) herdrApp?.publisher.update(text)
-      }
+      terminalStatus.update(run, terminalLine.text(run))
       settleLaunches(run)
       // Only this session's own runs get cards and reach the agent, as Gentle
       // AI's job notices go only to the session that started the job. Another
@@ -381,12 +349,8 @@ function ciLocal(pi: ExtensionAPI, { launchWaitMs }: { launchWaitMs: number }) {
 
   pi.on('session_shutdown', async () => {
     stop()
-    // The sidebar token goes with the session (its TTL would end it anyway);
-    // the label has no TTL: clearing it here is what removes it. Both are
-    // cleared at once, so a slow one does not hold up the other.
-    herdr?.publisher.update(null)
-    herdrApp?.publisher.update(null)
-    await Promise.all([herdr?.publisher.idle(), herdrApp?.publisher.idle()])
+    programStatus?.clear()
+    programStatus = undefined
     startReason = undefined
     delete (globalThis as Record<symbol, unknown>)[FLAG]
   })

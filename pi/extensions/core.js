@@ -19,11 +19,11 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs'
-import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join } from 'node:path'
 
 import { BRAND, GLYPHS, alive, duration, lastRun, render, runState } from '@jals1212/ci-local/status'
+import { programStatusClear, programStatusReport, programStatusSet } from './program-status.js'
 
 const PROJECT_LINE = /^\s*CI_PROJECT=(?:"([a-z0-9][a-z0-9_-]*)"|'([a-z0-9][a-z0-9_-]*)'|([a-z0-9][a-z0-9_-]*))\s*(?:#.*)?$/
 
@@ -685,42 +685,26 @@ export function exitCard({ pid, code, signal = null, output, tail = outputTail(o
   }
 }
 
-// Herdr (https://herdr.dev): in a pane Herdr runs, the footer line is also the
-// pane's `$ci` metadata token, so a row `["$ci"]` in Herdr's Agents sidebar
-// shows the run. A token is display only: it never touches the agent's state.
+// The terminal line: what the terminal's `ci` record (OSC 7501, below) says
+// for a run, the footer line kept short, with its result for a while after.
 
-/** The token's name, as a sidebar row names it: `$ci`. */
-export const HERDR_TOKEN = 'ci'
-/** Who reports the token. No sequence numbers: one sender, one report at a time. */
-export const HERDR_SOURCE = 'ci-local'
-/** Herdr drops the token this long after the last report: a Pi gone leaves nothing behind. */
-export const HERDR_TTL_MS = 30_000
-/** A token unchanged is reported again this often, well inside its TTL. */
-export const HERDR_REFRESH_MS = 10_000
-/** How long a run's result stays in the sidebar after the run ends. */
-export const HERDR_RESULT_MS = 5 * 60_000
-/** Herdr keeps at most this many characters of a token. */
-export const HERDR_TOKEN_MAX = 80
-
-/** The pane and socket of the Herdr pane this process runs in, or null outside one. */
-export function herdrPane(env = process.env) {
-  const pane = env.HERDR_PANE_ID?.trim()
-  const socket = env.HERDR_SOCKET_PATH?.trim()
-  return env.HERDR_ENV === '1' && pane && socket ? { pane, socket } : null
-}
+/** How long a run's result stays in the terminal's record after the run ends. */
+export const TERMINAL_RESULT_MS = 5 * 60_000
+/** The record's message is kept to this many characters. */
+export const TERMINAL_LINE_MAX = 80
 
 function clip(text) {
   const chars = [...text]
-  return chars.length <= HERDR_TOKEN_MAX ? text : chars.slice(0, HERDR_TOKEN_MAX - 1).join('') + '…'
+  return chars.length <= TERMINAL_LINE_MAX ? text : chars.slice(0, TERMINAL_LINE_MAX - 1).join('') + '…'
 }
 
 /**
- * What the token says for a run: the footer line while it is in flight, and
- * its result for HERDR_RESULT_MS after it ended (by its end event; a run that
+ * What the terminal line says for a run: the footer line while it is in flight,
+ * and its result for TERMINAL_RESULT_MS after it ended (by its end event; a run that
  * stopped without one, from when this session saw it stop). Null otherwise:
  * no run, or a result older than that, or a run found already stopped.
  */
-export function createHerdrLine({ now = Date.now } = {}) {
+export function createTerminalLine({ now = Date.now } = {}) {
   let flying // the key of the last run seen in flight
   const endedAt = new Map()
   return {
@@ -736,125 +720,36 @@ export function createHerdrLine({ now = Date.now } = {}) {
         endedAt.set(run.key, Number.isFinite(ended) ? ended : run.key === flying ? now() : null)
       }
       const ended = endedAt.get(run.key)
-      return ended !== null && now() - ended < HERDR_RESULT_MS ? clip(footerText(run.state, now())) : null
+      return ended !== null && now() - ended < TERMINAL_RESULT_MS ? clip(footerText(run.state, now())) : null
     },
   }
 }
 
-/** The socket request that sets the token (with its TTL), or clears it (null). */
-export function herdrReport(pane, value) {
-  const params = { pane_id: pane, source: HERDR_SOURCE, tokens: { [HERDR_TOKEN]: value } }
-  if (value !== null) params.ttl_ms = HERDR_TTL_MS
-  return { method: 'pane.report_metadata', params }
-}
+// The Program Status Protocol (OSC 7501, see program-status.js): the same line
+// is also the `ci` record of the terminal Pi runs in, whichever terminal that
+// is. The state is the run's own; a record is written when what it would say
+// changes, and cleared when the line goes (or the session ends).
 
-let herdrRequests = 0
-
-/**
- * A sender of the token to Herdr's socket (one JSON line, one reply): resolves
- * true when Herdr accepted it, false on any error or after `timeoutMs`.
- */
-export function herdrSend({ pane, socket }, { timeoutMs = 2000 } = {}) {
-  return (value) =>
-    new Promise((resolve) => {
-      const id = `ci-local-${process.pid}-${++herdrRequests}`
-      let reply = ''
-      let done = false
-      const finish = (ok) => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        conn.destroy()
-        resolve(ok)
-      }
-      const conn = createConnection(socket)
-      const timer = setTimeout(() => finish(false), timeoutMs)
-      timer.unref?.()
-      conn.on('connect', () => conn.write(JSON.stringify({ id, ...herdrReport(pane, value) }) + '\n'))
-      conn.on('data', (data) => {
-        reply += data
-        const end = reply.indexOf('\n')
-        if (end < 0) return
-        try {
-          const answer = JSON.parse(reply.slice(0, end))
-          finish(answer.id === id && answer.result?.type === 'ok')
-        } catch {
-          finish(false)
-        }
-      })
-      conn.on('error', () => finish(false))
-      conn.on('close', () => finish(false))
-    })
-}
-
-// herdr-app (the Herdr desktop app, on herdr-core `hc`): it has no metadata
-// tokens; a terminal's labels play their part. In a terminal hc runs
-// (`HC_TERMINAL_ID`), the token is the terminal's `ci` label, which a sidebar
-// mod reads from `terminals()[i].labels.ci`. A label has no TTL, so it is not
-// reported again while unchanged, and the session clears it when it ends.
-
-/** The address of the herdr-app (hc) terminal this process runs in, or null outside one. */
-export function herdrAppTerminal(env = process.env) {
-  const terminal = env.HC_TERMINAL_ID?.trim()
-  return terminal ? { terminal } : null
-}
+const PROGRAM_STATUS_ID = 'ci'
+const PROGRAM_STATUS_APP = 'ci-local'
+const PROGRAM_STATUS_STATES = { queued: 'working', starting: 'working', running: 'working', passed: 'done', failed: 'error', stopped: 'idle' }
 
 /**
- * A sender of the token as the terminal's `ci` label (`hc label <t> ci=<value>`;
- * an empty value removes it): resolves true when hc exits 0, false on any
- * error or after `timeoutMs`.
+ * Keeps the terminal's `ci` record in step with `update(run, text)`, `text` being
+ * the terminal line of the run (null: none, so the record goes). A run has no
+ * real percentage, so no progress. `stream` is process.stdout unless given.
  */
-export function herdrAppSend({ terminal }, { bin = 'hc', timeoutMs = 2000 } = {}) {
-  return (value) =>
-    new Promise((resolve) => {
-      execFile(bin, ['label', terminal, `${HERDR_TOKEN}=${value ?? ''}`], { timeout: timeoutMs, windowsHide: true }, (error) => resolve(!error))
-    })
-}
-
-/**
- * Keeps Herdr's token in step with `update(value)` (null clears it): a report
- * when the value changes, again every HERDR_REFRESH_MS while it stays, one
- * report at a time (the latest value waits for the one on its way). A failed
- * report is tried again at the next update. `idle()` resolves once nothing is
- * on its way.
- */
-export function createHerdrPublisher({ send, now = Date.now, refreshMs = HERDR_REFRESH_MS }) {
-  let shown = null // what Herdr has
-  let sentAt = 0
-  let inFlight = null
-  let pending // the value to report once inFlight is done
-  const update = (value) => {
-    if (inFlight) {
-      pending = value
-      return
-    }
-    const due = value !== shown || (value !== null && now() - sentAt >= refreshMs)
-    if (!due) return
-    let sending
-    try {
-      sending = Promise.resolve(send(value))
-    } catch {
-      sending = Promise.resolve(false)
-    }
-    inFlight = sending
-      .catch(() => false)
-      .then((ok) => {
-        if (ok) {
-          shown = value
-          sentAt = now()
-        }
-        inFlight = null
-        if (pending !== undefined) {
-          const next = pending
-          pending = undefined
-          update(next)
-        }
-      })
+export function createProgramStatusLine({ stream } = {}) {
+  let shown = null // the report the terminal has
+  const update = (run, line) => {
+    if (!run || line === null) return clear()
+    const state = PROGRAM_STATUS_STATES[run.state.state] ?? 'idle'
+    const status = { state, id: PROGRAM_STATUS_ID, app: PROGRAM_STATUS_APP, title: 'ci', msg: line }
+    const report = programStatusReport(status)
+    if (report !== shown && programStatusSet(status, stream)) shown = report
   }
-  return {
-    update,
-    async idle() {
-      while (inFlight) await inFlight
-    },
+  const clear = () => {
+    if (shown !== null && programStatusClear(PROGRAM_STATUS_ID, stream)) shown = null
   }
+  return { update, clear }
 }

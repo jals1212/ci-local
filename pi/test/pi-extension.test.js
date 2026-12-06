@@ -22,16 +22,10 @@ import {
   eventsFileFor,
   findProject,
   footerText,
-  HERDR_RESULT_MS,
-  HERDR_REFRESH_MS,
-  HERDR_TOKEN_MAX,
-  createHerdrLine,
-  createHerdrPublisher,
-  herdrPane,
-  herdrReport,
-  herdrSend,
-  herdrAppTerminal,
-  herdrAppSend,
+  createProgramStatusLine,
+  createTerminalLine,
+  TERMINAL_LINE_MAX,
+  TERMINAL_RESULT_MS,
   ciLocalBin,
   exitCard,
   launchReport,
@@ -732,138 +726,147 @@ test('launchReport: a launch killed by a signal before its run says so', () => {
   assert.match(report, /^ci-local was killed by SIGKILL before a run started\./)
 })
 
-// Herdr: the sidebar's $ci token, in a pane Herdr runs.
+// The terminal line: what the terminal's ci record (OSC 7501) says for a run.
 
 const stateOf = (events) => readRun(eventsFile(events)).state
 const finished = (ms, extra = {}) => [run(), { ts: ago(ms), event: 'end', result: 'passed', durationMs: 61_000, devStack: 'none', ...extra }]
 
-test('herdrPane: only inside a Herdr pane, with its pane and socket', () => {
-  assert.equal(herdrPane({}), null)
-  assert.equal(herdrPane({ HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1' }), null)
-  assert.equal(herdrPane({ HERDR_ENV: '0', HERDR_PANE_ID: 'w1:p1', HERDR_SOCKET_PATH: '/s' }), null)
-  assert.equal(herdrPane({ HERDR_ENV: '1', HERDR_PANE_ID: ' ', HERDR_SOCKET_PATH: '/s' }), null)
-  assert.deepEqual(herdrPane({ HERDR_ENV: '1', HERDR_PANE_ID: 'w1:p1', HERDR_SOCKET_PATH: '/s' }), { pane: 'w1:p1', socket: '/s' })
-})
-
-test('createHerdrLine: the footer while a run is in flight, nothing without a run', () => {
-  const line = createHerdrLine()
+test('createTerminalLine: the footer while a run is in flight, nothing without a run', () => {
+  const line = createTerminalLine()
   assert.equal(line.text(null), null)
   const flying = stateOf([run(), { ts: ago(1), event: 'start', step: 'lint', index: 2, total: 4 }])
   assert.equal(line.text({ key: 'k', state: flying }), footerText(flying))
 })
 
-test('createHerdrLine: a result shows for HERDR_RESULT_MS after its end, then goes', () => {
-  const line = createHerdrLine()
+test('createTerminalLine: a result shows for TERMINAL_RESULT_MS after its end, then goes', () => {
+  const line = createTerminalLine()
   const recent = stateOf(finished(60_000))
   assert.equal(line.text({ key: 'a', state: recent }), footerText(recent))
-  const old = stateOf(finished(HERDR_RESULT_MS + 1000))
+  const old = stateOf(finished(TERMINAL_RESULT_MS + 1000))
   assert.equal(line.text({ key: 'b', state: old }), null)
 })
 
-test('createHerdrLine: a stopped run (no end) shows from when it was seen stopping, not one found stopped', () => {
+test('createTerminalLine: a stopped run (no end) shows from when it was seen stopping, not one found stopped', () => {
   let now = 1_000_000
-  const line = createHerdrLine({ now: () => now })
+  const line = createTerminalLine({ now: () => now })
   const stopped = stateOf([run({ pid: deadPid() })])
   assert.equal(line.text({ key: 'old', state: stopped }), null, 'found stopped: when it ended is unknown')
   const flying = stateOf([run()])
   line.text({ key: 'new', state: flying })
   assert.equal(line.text({ key: 'new', state: stopped }), footerText(stopped))
-  now += HERDR_RESULT_MS
+  now += TERMINAL_RESULT_MS
   assert.equal(line.text({ key: 'new', state: stopped }), null)
 })
 
-test('createHerdrLine: clipped to what Herdr keeps of a token', () => {
-  const line = createHerdrLine()
+test('createTerminalLine: clipped to TERMINAL_LINE_MAX characters', () => {
+  const line = createTerminalLine()
   const long = stateOf([run(), { ts: ago(1), event: 'start', step: 'x'.repeat(200), index: 1, total: 4 }])
   const text = line.text({ key: 'k', state: long })
-  assert.equal([...text].length, HERDR_TOKEN_MAX)
+  assert.equal([...text].length, TERMINAL_LINE_MAX)
   assert.ok(text.endsWith('…'))
 })
 
-test('herdrReport: the token, a TTL, or a clear', () => {
-  assert.deepEqual(herdrReport('w1:p1', 'x'), { method: 'pane.report_metadata', params: { pane_id: 'w1:p1', source: 'ci-local', tokens: { ci: 'x' }, ttl_ms: 30_000 } })
-  assert.deepEqual(herdrReport('w1:p1', null), { method: 'pane.report_metadata', params: { pane_id: 'w1:p1', source: 'ci-local', tokens: { ci: null } } })
-})
+// Program Status Protocol (OSC 7501): the `ci` record of the terminal Pi runs in.
 
-test('createHerdrPublisher: sends on change, refreshes before the TTL, clears once, one at a time', async () => {
-  let now = 0
-  const sent = []
-  const send = async (value) => (sent.push(value), true)
-  const publisher = createHerdrPublisher({ send, now: () => now })
-  publisher.update(null)
-  assert.deepEqual(sent, [], 'nothing shown, nothing to clear')
-  publisher.update('a')
-  publisher.update('b') // while 'a' is on its way: kept for after
-  publisher.update('c') // the latest wins
-  assert.deepEqual(sent, ['a'])
-  await publisher.idle()
-  assert.deepEqual(sent, ['a', 'c'])
-  publisher.update('c')
-  assert.deepEqual(sent, ['a', 'c'], 'unchanged: not again')
-  now += HERDR_REFRESH_MS
-  publisher.update('c')
-  assert.deepEqual(sent, ['a', 'c', 'c'], 'refreshed before its TTL ends')
-  await publisher.idle()
-  publisher.update(null)
-  await publisher.idle()
-  publisher.update(null)
-  assert.deepEqual(sent, ['a', 'c', 'c', null])
-})
+const fakeTerminal = (isTTY = true) => {
+  const out = { isTTY, writes: [], write(data) { out.writes.push(data); return true } }
+  return out
+}
+const osc = (state, text) => `\x1b]7501;state=${state}:id=ci:app=ci-local:title=Y2k=:msg=${Buffer.from(text).toString('base64')}\x1b\\`
+const OSC_CLEAR = '\x1b]7501;state=clear:id=ci\x1b\\'
 
-test('createHerdrPublisher: a failed send is tried again on the next update', async () => {
-  const sent = []
-  let ok = false
-  const publisher = createHerdrPublisher({ send: async (value) => (sent.push(value), ok) })
-  publisher.update('a')
-  await publisher.idle()
-  ok = true
-  publisher.update('a')
-  await publisher.idle()
-  publisher.update('a')
-  await publisher.idle()
-  assert.deepEqual(sent, ['a', 'a'])
-})
-
-test('herdrSend: one JSON line to the socket, true when Herdr says ok, false otherwise', async () => {
-  const { createServer } = await import('node:net')
-  const socket = join(mkdtempSync(join(tmpdir(), 'hs-')), 's.sock')
-  const got = []
-  const server = createServer((conn) => {
-    conn.on('data', (data) => {
-      const request = JSON.parse(String(data).trim())
-      got.push(request)
-      conn.write(JSON.stringify({ id: request.id, result: { type: 'ok' } }) + '\n')
-    })
-  })
-  await new Promise((resolve) => server.listen(socket, resolve))
-  try {
-    assert.equal(await herdrSend({ pane: 'w1:p1', socket })('x'), true)
-    assert.equal(got[0].method, 'pane.report_metadata')
-    assert.deepEqual(got[0].params.tokens, { ci: 'x' })
-    assert.equal(typeof got[0].id, 'string')
-  } finally {
-    server.close()
+test('createProgramStatusLine: the run\'s real state, with the terminal line as its message', () => {
+  const states = [
+    ['queued', 'working'],
+    ['starting', 'working'],
+    ['running', 'working'],
+    ['passed', 'done'],
+    ['failed', 'error'],
+    ['stopped', 'idle'],
+  ]
+  for (const [ci, protocol] of states) {
+    const terminal = fakeTerminal()
+    const line = createProgramStatusLine({ stream: terminal })
+    line.update({ key: 'k', state: { state: ci } }, `🚦 ci-local · ${ci}`)
+    assert.deepEqual(terminal.writes, [osc(protocol, `🚦 ci-local · ${ci}`)], ci)
   }
-  assert.equal(await herdrSend({ pane: 'w1:p1', socket: join(tmpdir(), 'no-such.sock') })('x'), false)
 })
 
-test('herdrAppTerminal: only inside a herdr-app terminal, with its address', () => {
-  assert.equal(herdrAppTerminal({}), null)
-  assert.equal(herdrAppTerminal({ HC_TERMINAL_ID: ' ' }), null)
-  assert.deepEqual(herdrAppTerminal({ HC_TERMINAL_ID: 't1' }), { terminal: 't1' })
+test('createProgramStatusLine: no progress while no real percentage is known', () => {
+  const terminal = fakeTerminal()
+  createProgramStatusLine({ stream: terminal }).update({ key: 'k', state: { state: 'running', step: { index: 2, total: 4 } } }, 'x')
+  assert.doesNotMatch(terminal.writes[0], /progress/)
 })
 
-test('herdrAppSend: the token is the terminal\'s ci label (empty clears it), true when hc exits 0', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'hc-'))
-  const log = join(dir, 'log')
-  const hc = join(dir, 'hc')
-  writeFileSync(hc, `#!/bin/sh\nprintf '%s|' "$@" >> '${log}'\necho >> '${log}'\n[ "$3" = "ci=fail" ] && exit 1\nexit 0\n`)
-  chmodSync(hc, 0o755)
-  const send = herdrAppSend({ terminal: 't1' }, { bin: hc })
-  assert.equal(await send('🚦 ci-local · ✓ passed'), true)
-  assert.equal(await send(null), true)
-  assert.equal(await send('fail'), false)
-  assert.equal(await herdrAppSend({ terminal: 't1' }, { bin: join(dir, 'missing') })('x'), false)
-  const { readFileSync } = await import('node:fs')
-  assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['label|t1|ci=🚦 ci-local · ✓ passed|', 'label|t1|ci=|', 'label|t1|ci=fail|'])
+test('createProgramStatusLine: a report only when the encoded report changes', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  const running = { key: 'k', state: { state: 'running' } }
+  line.update(running, 'a')
+  line.update(running, 'a')
+  line.update(running, 'a')
+  assert.equal(terminal.writes.length, 1)
+  line.update(running, 'b')
+  assert.deepEqual(terminal.writes, [osc('working', 'a'), osc('working', 'b')])
+  line.update({ key: 'k', state: { state: 'passed' } }, 'b')
+  line.update({ key: 'k', state: { state: 'passed' } }, 'b')
+  assert.deepEqual(terminal.writes.slice(2), [osc('done', 'b')])
+})
+
+test('createProgramStatusLine: a line gone (no run, or a result past its window) clears the record once', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  line.update(null, null)
+  assert.deepEqual(terminal.writes, [], 'nothing shown: nothing to clear')
+  line.update({ key: 'k', state: { state: 'passed' } }, 'a')
+  line.update({ key: 'k', state: { state: 'passed' } }, null)
+  line.update(null, null)
+  assert.deepEqual(terminal.writes, [osc('done', 'a'), OSC_CLEAR])
+  line.update({ key: 'k', state: { state: 'passed' } }, 'a')
+  assert.equal(terminal.writes.length, 3, 'shown again after a clear')
+})
+
+test('createProgramStatusLine: clear() on the way out, once, and only when something is shown', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  line.clear()
+  assert.deepEqual(terminal.writes, [])
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  line.clear()
+  line.clear()
+  assert.deepEqual(terminal.writes, [osc('working', 'a'), OSC_CLEAR])
+})
+
+test('createProgramStatusLine: writes nothing to a stream that is not a terminal, and never throws', () => {
+  const pipe = fakeTerminal(false)
+  const line = createProgramStatusLine({ stream: pipe })
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  line.clear()
+  assert.deepEqual(pipe.writes, [])
+  const broken = createProgramStatusLine({ stream: { isTTY: true, write() { throw new Error('EPIPE') } } })
+  assert.doesNotThrow(() => {
+    broken.update({ key: 'k', state: { state: 'running' } }, 'a')
+    broken.clear()
+  })
+})
+
+test('createProgramStatusLine: a report that could not be written is tried again at the next update', () => {
+  const terminal = fakeTerminal(false)
+  const line = createProgramStatusLine({ stream: terminal })
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  terminal.isTTY = true
+  line.update({ key: 'k', state: { state: 'running' } }, 'a')
+  assert.deepEqual(terminal.writes, [osc('working', 'a')])
+})
+
+test('createProgramStatusLine: a real run, with the terminal line as its message', () => {
+  const terminal = fakeTerminal()
+  const line = createProgramStatusLine({ stream: terminal })
+  const lineOf = createTerminalLine()
+  const flying = { key: 'k', state: stateOf([run(), { ts: ago(1), event: 'start', step: 'lint', index: 2, total: 4 }]) }
+  line.update(flying, lineOf.text(flying))
+  const failed = { key: 'k', state: stateOf(finished(1000, { result: 'failed' })) }
+  assert.equal(failed.state.state, 'failed')
+  line.update(failed, lineOf.text(failed))
+  assert.deepEqual(terminal.writes, [osc('working', lineOf.text(flying)), osc('error', lineOf.text(failed))])
 })
