@@ -38,67 +38,6 @@ runs ci-local or Docker itself:
   shows it where it lists extension statuses: Gentle Shell, for one, under
   **Integrations** in the sidebar's Status card (or in its bottom bar on a
   narrow terminal).
-- **Herdr sidebar**: in a [Herdr](https://herdr.dev) pane (`HERDR_ENV=1`,
-  `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`), the status line is also the pane's
-  `ci` metadata token while a run is queued or running, and its result for 5
-  minutes after it ends. The token is display only: the agent's state in
-  Herdr does not change. It is reported again every 10 seconds with a
-  30-second TTL, so it goes away when Pi does. To show it, add a `$ci` row to
-  the Agents sidebar in Herdr's `config.toml`, then run `herdr server reload-config`:
-
-  ```toml
-  [ui.sidebar.agents]
-  rows = [
-    ["state_icon", "machine", "workspace", "tab"],
-    ["agent"],
-    [{ token = "$ci", rules = [
-      { contains = "✗", fg = "#f38ba8" },
-      { contains = "✓", fg = "#a6e3a1" },
-      { contains = "⧗", fg = "#f9e2af" },
-    ] }],
-  ]
-  ```
-- **herdr-app sidebar**: in a terminal of the [Herdr app](https://herdr.dev)
-  (herdr-core sets `HC_TERMINAL_ID`), the same line is the terminal's `ci`
-  label, set with `hc label <terminal> ci=<line>`, with the same 5-minute
-  result window. A label has no TTL: the session removes it when it ends, and
-  a session that starts in another terminal first removes it from the one it
-  leaves, so a Pi killed without ending can leave the last line until the
-  next session replaces it. Both sidebars are served when both environments
-  are present. The Herdr app's shipped Agents panel does not show labels, so
-  showing it takes a copy of that panel (mods and layouts shipped with Herdr
-  are read-only; a clone is yours):
-
-  1. Clone the layout you use and the `agents` mod:
-
-     ```sh
-     herdr-app do layout.clone '{"name":"main","as":"my-layout"}'
-     herdr-app do mod.clone '{"name":"agents","as":"my-agents"}'
-     ```
-
-  2. In `~/.config/herdr-app/layouts/my-layout.json`, point the Agents block
-     to the clone: `"content": { "mod": "my-agents" }`.
-  3. In `~/.config/herdr-app/mods/my-agents/main.js`, import `terminals` from
-     `"herdr"`, read each terminal's labels by address, and add a line to the
-     agent's row when it has a `ci` label:
-
-     ```js
-     // where the rows are built: the labels of every terminal, by address
-     const labelsOf = new Map(terminals().map((x) => [x.address, x.labels ?? {}]))
-
-     // in the row of agent `a` (`t` is the mod's theme())
-     const ci = labelsOf.get(a.address)?.ci ?? ''
-     const ciColor = ci.includes('✗') ? '#f38ba8' : ci.includes('✓') ? '#a6e3a1' : ci.includes('⧗') ? '#f9e2af' : t.muted
-     // ...the row...
-       .when(Boolean(ci), (el) => el.child(div().min_w(0).truncate().text_size(12).text_color(ciColor).child(ci)))
-     ```
-
-  4. Check the mod, which the app reloads on save:
-     `herdr-app check ~/.config/herdr-app/mods/my-agents`.
-
-  To try the mod without a run, set a label by hand in a Herdr app terminal
-  with `hc label "$HC_TERMINAL_ID" ci="✓ test"`,
-  and remove it with `hc label "$HC_TERMINAL_ID" ci=`.
 - **Terminal status (OSC 7501)**: in any terminal, the same line is also the
   `ci` record of the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status.md)
   (an escape sequence, draft rev 0.4), for a terminal or a multiplexer that
@@ -109,6 +48,9 @@ runs ci-local or Docker itself:
   title (`id=ci:app=ci-local`). It carries no progress: a run has no real
   percentage. It is written when it changes, and cleared (`state=clear:id=ci`)
   when the line goes, after the 5 minutes of a result or when the session ends.
+  It is the only report to the terminal: nothing goes to Herdr's socket and no
+  `hc label` runs. A herdr-core terminal keeps the record as `records.ci` (see
+  `hc get <terminal> --json`), where a Herdr app mod can read it.
 - **Only the session's own runs** get the cards and the notification, and
   reach the agent: runs this session started. A run started from Pi's bash
   tool names its session (ci-local records Pi's `PI_SESSION_ID` as `session`

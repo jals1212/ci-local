@@ -11,7 +11,18 @@ add or change behaviour and a patch version fixes.
 - Program Status Protocol (OSC 7501): in any terminal, the status line is also
   the terminal's `ci` record (`working`, `done`, `error` or `idle`, from the
   run's own state), written to stdout when it is a terminal and cleared when
-  the line goes. Herdr's token and label are unchanged.
+  the line goes.
+
+### Removed
+
+- The Herdr channels: the pane's `$ci` token over Herdr's socket
+  (`HERDR_SOCKET_PATH`, refreshed every 10 seconds) and the herdr-app
+  terminal's `ci` label (`hc label`). OSC 7501 is now the only report to the
+  terminal; a herdr-core terminal keeps it as `records.ci`. The exports
+  `herdrPane`, `herdrSend`, `herdrReport`, `herdrAppTerminal`, `herdrAppSend`,
+  `createHerdrPublisher` and the `HERDR_*` constants are gone;
+  `createHerdrLine` is now `createTerminalLine` (`TERMINAL_RESULT_MS`,
+  `TERMINAL_LINE_MAX`).
 
 ## 0.7.1
 
